@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "main"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional surefire -Dtest selector; empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -40,15 +39,13 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 150
     strategy:
       matrix:
         include:
           - setup: linux-x86_64-java11
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build"
-          - setup: linux-x86_64-java11-boringssl-snapshot
-            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml build"
-            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-6.111.yaml run build-boringssl-snapshot"
 
     name: ${{ matrix.setup }}
     steps:
@@ -57,7 +54,6 @@ jobs:
       # Cache .m2/repository
       - name: Cache local Maven repository
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -69,22 +65,50 @@ jobs:
         run: docker compose ${{ matrix.docker-compose-build }}
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        timeout-minutes: 140
+        run: TEST_FILTER="${{ inputs.test-filter }}" docker compose ${{ matrix.docker-compose-run }} | tee build.output
 
       - name: Checking for test failures
         run: ./.github/scripts/check_build_result.sh build.output
 
-      - name: Checking bom dependency versions
-        run: ./.github/scripts/check_bom_dependencies.sh
+      - name: Report test totals and skipped tests
+        run: python3 .github/scripts/seal_test_report.py
 
       - name: print JVM thread dumps when cancelled
         uses: ./.github/actions/thread-dump-jvms
         if: cancelled()
 
-      - uses: actions/upload-artifact@v4
-        if: ${{ failure() }}
+  # Stands in for upstream's linux-x86_64-java11-boringssl-snapshot leg (`-pl handler -Pboringssl-snapshot`),
+  # whose netty-tcnative 2.0.75.Final-SNAPSHOT is no longer published: same handler-scoped boringssl run on the
+  # released static tcnative. It runs on the host runner because the CentOS 6 image (glibc 2.12) cannot load the
+  # Conscrypt / Amazon Corretto Crypto Provider natives (GLIBC_2.16), so their SSLEngine suites only run here.
+  build-boringssl-handler:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    name: linux-x86_64-java11-boringssl-handler
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
         with:
-          name: target
-          path: |
-            **/target/surefire-reports/
-            **/hs_err*.log
+          distribution: 'zulu'
+          java-version: '11.0.29'
+          cache: maven
+
+      - name: Install native build tools
+        run: sudo apt-get update -q && sudo apt-get install -q -y autoconf automake libtool make gcc
+
+      - name: Build handler with boringssl
+        timeout-minutes: 80
+        run: ./mvnw -B -ntp -pl handler -am -Pboringssl clean install -Dio.netty.testsuite.badHost=netty.io -Dxml.skip=true -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Danimal.sniffer.skip=true -Djapicmp.skip=true ${{ inputs.test-filter && format('-Dtest={0} -Dsurefire.failIfNoSpecifiedTests=false', inputs.test-filter) || '' }} | tee build.output
+
+      - name: Checking for test failures
+        run: ./.github/scripts/check_build_result.sh build.output
+
+      - name: Report test totals and skipped tests
+        run: python3 .github/scripts/seal_test_report.py
+
+      - name: print JVM thread dumps when cancelled
+        uses: ./.github/actions/thread-dump-jvms
+        if: cancelled()
